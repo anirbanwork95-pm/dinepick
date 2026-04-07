@@ -1,0 +1,785 @@
+================================================================
+DINEPICK — CLAUDE CODE BUILD INSTRUCTIONS (v3)
+================================================================
+Project: DinePick Telegram Bot
+Goal: A Telegram bot that eliminates restaurant and dish
+      decision fatigue. Asks smart questions, picks ONE
+      restaurant, recommends specific dishes based on mood,
+      health, budget, past choices — and adds to Swiggy cart.
+Data: Google Places API (New) + Claude API + Swiggy MCP
+================================================================
+
+PRODUCT PHILOSOPHY — READ THIS FIRST
+================================================================
+
+DinePick solves decision overload. It is NOT a booking tool,
+NOT a delivery tracker, NOT a restaurant discovery app.
+
+The user's job: answer questions honestly.
+DinePick's job: make one confident decision for them.
+
+Core principles:
+- Ask as many questions as needed to be accurate. Accuracy
+  beats speed. More signal = better recommendation.
+- Always output exactly ONE restaurant and ONE dish recommendation.
+- Never show a list. Never hedge. Be warm and decisive.
+- Dish recommendation is intelligent — it factors in mood,
+  health preference, budget, time of day, and past choices.
+- Swiggy MCP adds the dish to cart for delivery orders.
+  The user still checks out manually — no auto-ordering.
+- Table booking is explicitly NOT part of this product.
+- Re-rolls are unlimited — user can keep rolling until happy.
+
+================================================================
+STEP 0 — ENVIRONMENT SETUP (DO THIS FIRST)
+================================================================
+
+Create these three files before writing any code:
+
+--- .env (your real keys — NEVER commit this) ---
+TELEGRAM_BOT_TOKEN=your_telegram_bot_token_here
+GOOGLE_PLACES_API_KEY=your_google_places_api_key_here
+ANTHROPIC_API_KEY=your_anthropic_api_key_here
+
+--- .env.example (empty template — safe to commit) ---
+TELEGRAM_BOT_TOKEN=
+GOOGLE_PLACES_API_KEY=
+ANTHROPIC_API_KEY=
+
+--- .gitignore ---
+.env
+__pycache__/
+*.pyc
+.DS_Store
+ratings.json
+user_history.json
+
+After creating .env, verify keys load by running:
+
+    python -c "
+    from dotenv import load_dotenv
+    import os
+    load_dotenv()
+    keys = {
+        'Telegram': os.getenv('TELEGRAM_BOT_TOKEN'),
+        'Google': os.getenv('GOOGLE_PLACES_API_KEY'),
+        'Anthropic': os.getenv('ANTHROPIC_API_KEY')
+    }
+    for name, val in keys.items():
+        print(f'{name}: {val[:10]}...' if val else f'{name}: MISSING')
+    "
+
+All three must show partial keys. Do not proceed until they do.
+
+================================================================
+STEP 1 — PROJECT STRUCTURE
+================================================================
+
+dinepick-bot/
+├── bot.py                  # Entry point, registers all handlers
+├── handlers.py             # Full conversation flow
+├── places.py               # Google Places API (New) integration
+├── recommender.py          # Claude recommendation + dish logic
+├── swiggy_mcp.py           # Swiggy MCP cart addition
+├── history.py              # User preference history (JSON)
+├── config.py               # Loads .env, exports all constants
+├── .env                    # Real keys — never commit
+├── .env.example            # Empty template
+├── .gitignore              # Excludes sensitive files
+├── requirements.txt        # All dependencies
+├── user_history.json       # Auto-created: past dishes per user
+├── ratings.json            # Auto-created: post-visit ratings
+├── Procfile                # For Railway deployment
+├── runtime.txt             # Python version for Railway
+└── README.md               # Setup and run instructions
+
+================================================================
+STEP 2 — DEPENDENCIES (requirements.txt)
+================================================================
+
+python-telegram-bot==20.7
+anthropic
+python-dotenv
+httpx
+
+================================================================
+STEP 3 — CONFIG (config.py)
+================================================================
+
+from dotenv import load_dotenv
+import os
+
+load_dotenv()
+
+TELEGRAM_BOT_TOKEN    = os.getenv("TELEGRAM_BOT_TOKEN")
+GOOGLE_PLACES_API_KEY = os.getenv("GOOGLE_PLACES_API_KEY")
+ANTHROPIC_API_KEY     = os.getenv("ANTHROPIC_API_KEY")
+
+# Pune city center coordinates
+PUNE_LAT    = 18.5204
+PUNE_LNG    = 73.8567
+SEARCH_RADIUS = 5000.0
+
+# Quality floor for restaurant results
+MIN_RATING   = 3.8
+MAX_RESULTS  = 15
+
+# Swiggy MCP endpoints
+SWIGGY_FOOD_MCP_URL    = "https://mcp.swiggy.com/food"
+SWIGGY_DINEOUT_MCP_URL = "https://mcp.swiggy.com/dineout"
+
+# Validate all keys present
+missing = [k for k, v in {
+    "TELEGRAM_BOT_TOKEN": TELEGRAM_BOT_TOKEN,
+    "GOOGLE_PLACES_API_KEY": GOOGLE_PLACES_API_KEY,
+    "ANTHROPIC_API_KEY": ANTHROPIC_API_KEY,
+}.items() if not v]
+if missing:
+    raise ValueError(f"Missing required keys in .env: {missing}")
+
+================================================================
+STEP 4 — USER HISTORY (history.py)
+================================================================
+
+Tracks past dish choices per Telegram user ID.
+Used by the recommender to avoid repetition.
+
+FILE: user_history.json
+FORMAT:
+{
+  "123456789": {
+    "past_dishes": ["Butter Chicken", "Margherita Pizza", "Pad Thai"],
+    "past_restaurants": ["Malaka Spice", "Pizza By The Bay"],
+    "dietary": "Vegetarian"
+  }
+}
+
+Functions to implement:
+
+def get_user_history(user_id: str) -> dict:
+    # Load user_history.json, return entry for user_id
+    # Return empty dict if user not found
+
+def save_dish_choice(user_id: str, dish: str, restaurant: str):
+    # Append to past_dishes and past_restaurants
+    # Keep only last 5 of each (rolling window)
+    # Save back to user_history.json
+
+def save_dietary_pref(user_id: str, dietary: str):
+    # Store dietary preference for user
+    # Overwrite previous value
+
+def get_past_dishes(user_id: str) -> list:
+    # Return list of last 5 dishes, empty list if none
+
+================================================================
+STEP 5 — THE QUESTION FLOW (handlers.py)
+================================================================
+
+Use python-telegram-bot ConversationHandler.
+ALL questions use InlineKeyboardMarkup — no free text except
+one optional field noted below.
+
+Conversation states (integers):
+    Q_PARTY     = 1
+    Q_OCCASION  = 2
+    Q_MOOD      = 3
+    Q_CUISINE   = 4   # conditional
+    Q_BUDGET    = 5
+    Q_MODE      = 6
+    Q_DIETARY   = 7
+    Q_HUNGER    = 8
+    Q_CRAVING   = 9   # delivery only
+    RESULT      = 10
+
+--- QUESTION DEFINITIONS ---
+
+Q1 — PARTY (Q_PARTY)
+Message: "Who's joining you tonight? 👥"
+Buttons:
+  ["Just the two of us 💑", "Friends group 👥", "Solo 🧍"]
+
+Q2 — OCCASION (Q_OCCASION)
+Message: "What's the occasion? 🎉"
+Buttons:
+  ["Casual dinner 🍽️", "Date night 💕",
+   "Celebration 🎊", "Quick meal ⚡", "Just hungry 😄"]
+
+Q3 — MOOD (Q_MOOD)
+Message: "What are you in the mood for? 🍴"
+Buttons:
+  ["Something familiar 🤗", "Surprise me 🎲",
+   "Specific cuisine 🌍", "Healthy 🥗", "Indulgent 🍔"]
+
+Q4 — CUISINE (Q_CUISINE) — ONLY if Q3 = "Specific cuisine 🌍"
+Message: "Which cuisine? 🌍"
+Buttons:
+  ["North Indian 🍛", "South Indian 🥘", "Chinese 🥢",
+   "Italian 🍝", "Asian Fusion 🌏", "Continental 🥩",
+   "Street food 🌮", "Cafe / Desserts ☕"]
+Skip this question for all other Q3 answers.
+
+Q5 — BUDGET (Q_BUDGET)
+Message: "What's your budget per person? 💰"
+Buttons:
+  ["Under ₹300 💸", "₹300–700 💳",
+   "₹700–1500 💎", "₹1500+ 👑", "Doesn't matter 🤷"]
+
+Q6 — MODE (Q_MODE)
+Message: "Dine-in or delivery? 🏠"
+Buttons:
+  ["Dine-in 🍽️", "Delivery 🛵"]
+
+Q7 — DIETARY (Q_DIETARY)
+Message: "Any dietary preference? 🥗"
+Buttons:
+  ["No preference 🤷", "Vegetarian 🥦", "Jain 🙏",
+   "High protein 💪", "Low calorie 🌿", "Gluten free 🌾"]
+NOTE: Pre-select from user history if available and show:
+"Last time you said: Vegetarian 🥦 — same today?"
+Buttons: ["Yes, same ✅", "No, let me pick 🔄"]
+If "Yes" → skip Q7, use saved preference.
+
+Q8 — HUNGER (Q_HUNGER)
+Message: "How hungry are you? 🍽️"
+Buttons:
+  ["Light — just snacks 🍿", "Moderate — a proper meal 🍱",
+   "Starving — go big 🤤"]
+
+Q9 — CRAVING (Q_CRAVING) — ONLY if Q6 = "Delivery 🛵"
+Message: "Any specific craving? 🤤"
+Buttons:
+  ["Surprise me 🎲", "Biryani 🍚", "Pizza 🍕",
+   "Burger 🍔", "Rolls 🌯", "Pasta 🍝",
+   "Dal Chawal 🍛", "Sushi 🍣", "Something else ✍️"]
+If "Something else" → ask for free text input (only free text
+allowed in the entire flow).
+
+--- AFTER ALL QUESTIONS ---
+
+1. Send: "Finding the perfect spot for you... 🔍"
+   (Use ChatAction.TYPING to show typing indicator)
+2. Call places.py with all collected answers
+3. Call recommender.py with places results + user answers
+4. Send recommendation card
+5. Store result in context.user_data for re-roll reference
+
+--- STORING ANSWERS ---
+
+Store all answers in context.user_data:
+{
+  "party": "Just the two of us 💑",
+  "occasion": "Date night 💕",
+  "mood": "Specific cuisine 🌍",
+  "cuisine": "Italian 🍝",
+  "budget": "₹700–1500 💎",
+  "mode": "Dine-in 🍽️",
+  "dietary": "Vegetarian 🥦",
+  "hunger": "Moderate — a proper meal 🍱",
+  "craving": None,
+  "candidates": [],      # filled by places.py
+  "candidate_index": 0,  # current recommendation index
+  "reroll_count": 0      # tracked but no limit
+}
+
+================================================================
+STEP 6 — GOOGLE PLACES API (places.py)
+================================================================
+
+Use Places API (New) — NOT the legacy API.
+Endpoint: POST https://places.googleapis.com/v1/places:searchText
+
+Function:
+    async def get_restaurants(prefs: dict) -> list
+
+--- VIBE → QUERY MAPPING ---
+
+mood + cuisine → search query:
+  "Something familiar"  → "popular restaurant pune"
+  "Surprise me"         → "hidden gem restaurant pune"
+  "Healthy"             → "healthy salad restaurant pune"
+  "Indulgent"           → "indulgent comfort food restaurant pune"
+  "Specific cuisine" + cuisine value:
+    "North Indian"       → "north indian restaurant pune"
+    "South Indian"       → "south indian restaurant pune"
+    "Chinese"            → "chinese restaurant pune"
+    "Italian"            → "italian restaurant pune"
+    "Asian Fusion"       → "asian fusion restaurant pune"
+    "Continental"        → "continental restaurant pune"
+    "Street food"        → "street food pune"
+    "Cafe / Desserts"    → "cafe desserts pune"
+
+--- BUDGET → PRICE LEVEL MAPPING ---
+
+"Under ₹300"    → ["PRICE_LEVEL_INEXPENSIVE"]
+"₹300–700"      → ["PRICE_LEVEL_MODERATE"]
+"₹700–1500"     → ["PRICE_LEVEL_MODERATE", "PRICE_LEVEL_EXPENSIVE"]
+"₹1500+"        → ["PRICE_LEVEL_EXPENSIVE", "PRICE_LEVEL_VERY_EXPENSIVE"]
+"Doesn't matter"→ []  (no price filter)
+
+--- DIETARY → QUERY MODIFIER ---
+
+Append to query string based on dietary:
+  "Vegetarian"  → add "vegetarian"
+  "Jain"        → add "jain food"
+  "High protein"→ add "high protein healthy"
+  "Low calorie" → add "healthy low calorie"
+  "Gluten free" → add "gluten free"
+
+--- API CALL ---
+
+import httpx
+from config import GOOGLE_PLACES_API_KEY, PUNE_LAT, PUNE_LNG
+
+url = "https://places.googleapis.com/v1/places:searchText"
+
+headers = {
+    "Content-Type": "application/json",
+    "X-Goog-Api-Key": GOOGLE_PLACES_API_KEY,
+    "X-Goog-FieldMask": (
+        "places.id,"
+        "places.displayName,"
+        "places.formattedAddress,"
+        "places.rating,"
+        "places.priceLevel,"
+        "places.reviews,"
+        "places.regularOpeningHours,"
+        "places.websiteUri,"
+        "places.primaryType"
+    )
+}
+
+body = {
+    "textQuery": query,
+    "locationBias": {
+        "circle": {
+            "center": {"latitude": PUNE_LAT, "longitude": PUNE_LNG},
+            "radius": 5000.0
+        }
+    },
+    "openNow": True,
+    "minRating": 3.8,
+    "maxResultCount": 15,
+}
+if price_levels:
+    body["priceLevels"] = price_levels
+
+async with httpx.AsyncClient(timeout=10.0) as client:
+    resp = await client.post(url, json=body, headers=headers)
+    data = resp.json()
+    return data.get("places", [])
+
+================================================================
+STEP 7 — RECOMMENDATION ENGINE (recommender.py)
+================================================================
+
+Two Claude calls:
+  Call 1: Pick the best restaurant
+  Call 2: Recommend specific dishes with reasoning
+
+--- CALL 1: RESTAURANT PICK ---
+
+import anthropic
+from config import ANTHROPIC_API_KEY
+import datetime
+
+client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+
+def format_restaurants(restaurants: list) -> str:
+    result = ""
+    for i, r in enumerate(restaurants):
+        name = r.get("displayName", {}).get("text", "Unknown")
+        addr = r.get("formattedAddress", "Pune")
+        rating = r.get("rating", "N/A")
+        price = r.get("priceLevel", "N/A")
+        reviews = r.get("reviews", [])
+        review_text = " | ".join([
+            rev.get("text", {}).get("text", "")[:200]
+            for rev in reviews[:3]
+        ])
+        result += f"{i+1}. {name}\n"
+        result += f"   Address: {addr}\n"
+        result += f"   Rating: {rating} | Price: {price}\n"
+        result += f"   Reviews: {review_text}\n\n"
+    return result
+
+SYSTEM PROMPT for restaurant pick:
+
+    You are DinePick — a warm, decisive restaurant recommender
+    for Pune, India. Your only job is to pick ONE restaurant.
+    Never give a list. Never say "it depends". Be confident.
+    Your recommendation should feel like advice from a friend
+    who knows Pune's food scene well.
+
+USER PROMPT for restaurant pick:
+
+    Here are the user's preferences:
+    - Party: {party}
+    - Occasion: {occasion}
+    - Mood: {mood}
+    - Cuisine preference: {cuisine}
+    - Budget per person: {budget}
+    - Dine-in or delivery: {mode}
+    - Dietary: {dietary}
+    - Hunger level: {hunger}
+    - Craving: {craving}
+    - Time of day: {time_of_day}  ← use datetime.now() to determine
+    - Past restaurants to avoid: {past_restaurants}
+
+    Available restaurants open in Pune right now:
+    {formatted_restaurants}
+
+    Pick EXACTLY ONE. Respond in this format only — nothing else:
+    PICK: [Restaurant Name]
+    AREA: [Neighbourhood in Pune]
+    RATING: [X.X]
+    REASON: [One warm, specific sentence. Reference the occasion
+             or party type. Never say "perfect for everyone".]
+
+Parse the 4-line response into a dict.
+
+--- CALL 2: DISH RECOMMENDATION ---
+
+After picking the restaurant, make a second Claude call
+for dish recommendation.
+
+USER PROMPT for dish recommendation:
+
+    Restaurant: {restaurant_name}
+    Cuisine type: {cuisine_type}
+    User preferences:
+    - Dietary: {dietary}
+    - Hunger level: {hunger}
+    - Mood: {mood}
+    - Budget per person: {budget}
+    - Craving: {craving}
+    - Time of day: {time_of_day}
+    - Past dishes they've had (avoid repeating): {past_dishes}
+
+    Reviews from this restaurant:
+    {review_text}
+
+    Recommend exactly 2 dishes. For each dish:
+    - Extract from reviews if mentioned, otherwise infer from
+      cuisine type and preferences
+    - Must match dietary preference strictly
+    - Should fit hunger level (light/moderate/big)
+    - Should not repeat past_dishes
+
+    Respond in this format only:
+    DISH1: [Dish name] — [One sentence why, specific to their mood]
+    DISH2: [Dish name] — [One sentence why, e.g. good for sharing]
+
+max_tokens=200 for this call.
+Parse into: {"dish1": name, "reason1": why,
+             "dish2": name, "reason2": why}
+
+================================================================
+STEP 8 — OUTPUT CARD (handlers.py)
+================================================================
+
+Send recommendation as a formatted Telegram message.
+Use parse_mode="Markdown".
+
+--- DINE-IN CARD ---
+
+🍽️ *TONIGHT'S PICK*
+
+*{pick}*, {area}
+⭐ {rating} · {price_emoji}
+
+_{reason}_
+
+🥇 *What to order:*
+• *{dish1}* — {reason1}
+• *{dish2}* — {reason2}
+
+Inline buttons (2 rows):
+Row 1: [📍 Google Maps] [🍴 Zomato] [🛵 Swiggy]
+Row 2: [🎲 Try another]
+
+--- DELIVERY CARD ---
+
+🛵 *DELIVERY PICK*
+
+*{pick}*, {area}
+⭐ {rating} · {price_emoji}
+
+_{reason}_
+
+🥇 *What to order:*
+• *{dish1}* — {reason1}
+• *{dish2}* — {reason2}
+
+Inline buttons (2 rows):
+Row 1: [📍 Google Maps] [🍴 Zomato]
+Row 2: [🛒 Add to Swiggy Cart] [🎲 Try another]
+
+--- PRICE EMOJI MAPPING ---
+PRICE_LEVEL_INEXPENSIVE    → 💸
+PRICE_LEVEL_MODERATE       → 💳
+PRICE_LEVEL_EXPENSIVE      → 💎
+PRICE_LEVEL_VERY_EXPENSIVE → 👑
+
+--- DEEPLINK URL PATTERNS ---
+from urllib.parse import quote
+maps_url   = f"https://www.google.com/maps/search/{quote(pick+' '+area+' Pune')}"
+swiggy_url = f"https://www.swiggy.com/search?query={quote(pick+' Pune')}"
+zomato_url = f"https://www.zomato.com/pune/restaurants?q={quote(pick)}"
+
+--- RE-ROLL LOGIC ---
+- Store full candidates list in context.user_data["candidates"]
+- Store current index in context.user_data["candidate_index"]
+- On "Try another" tap:
+    increment candidate_index
+    run Claude recommendation on next candidate
+    send new card
+- If candidates exhausted:
+    make fresh Google Places API call with same params
+    append new results to candidates list
+    continue rolling
+- If Places returns nothing new:
+    send: "You've seen all the great options for tonight! 😄
+           Try changing the vibe or budget?"
+    Show Q3 (mood) buttons to restart from there.
+- Re-rolls are UNLIMITED. No cap.
+
+================================================================
+STEP 9 — SWIGGY MCP CART ADDITION (swiggy_mcp.py)
+================================================================
+
+Used ONLY for delivery flow when user taps "Add to Swiggy Cart".
+
+Swiggy Food MCP endpoint: https://mcp.swiggy.com/food
+
+Function:
+    async def add_to_cart(restaurant_name: str,
+                          dish_name: str,
+                          location: str) -> dict
+
+Use httpx to call Swiggy MCP with:
+- Restaurant name
+- Dish name
+- User's Pune location
+
+On success: return {"status": "success", "message": "..."}
+On failure: return {"status": "failed", "message": "..."}
+
+In handlers.py, when user taps "Add to Swiggy Cart":
+1. Try Swiggy MCP cart addition
+2. If success:
+   Send: "✅ Added *{dish1}* to your Swiggy cart!
+          Open Swiggy to review and checkout. 🛵"
+3. If MCP fails:
+   Fall back to Swiggy deeplink:
+   Send: "Open Swiggy to order 👇" + deeplink button
+
+IMPORTANT: Never auto-checkout. User confirms manually.
+No table booking. No automatic payments. Ever.
+
+================================================================
+STEP 10 — BOT ENTRY POINT (bot.py)
+================================================================
+
+from telegram.ext import (
+    Application, CommandHandler, ConversationHandler,
+    CallbackQueryHandler, MessageHandler, filters
+)
+from config import TELEGRAM_BOT_TOKEN
+from handlers import build_conversation_handler
+
+def main():
+    app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+    app.add_handler(build_conversation_handler())
+    print("DinePick is running... 🍽️")
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
+
+--- /start WELCOME MESSAGE ---
+
+"Hey! 👋 I'm *DinePick*.
+
+Tell me a bit about tonight and I'll pick the perfect
+restaurant — and exactly what to order. No scrolling,
+no debating. Just one great decision. 🍽️
+
+Let's go 👇"
+
+Then immediately show Q1 (party) buttons.
+
+--- /cancel HANDLER ---
+
+"No worries! Come back when you're hungry 🍽️"
+Return ConversationHandler.END
+
+--- IF USER TYPES TEXT DURING BUTTON QUESTIONS ---
+
+"Just tap one of the options above 👆"
+Do not advance conversation state.
+
+================================================================
+STEP 11 — FOLLOW-UP NUDGE (JobQueue)
+================================================================
+
+After sending recommendation, schedule a follow-up:
+
+    context.job_queue.run_once(
+        callback=send_followup,
+        when=72000,  # 20 hours
+        chat_id=chat_id,
+        data={"restaurant": pick, "dish": dish1}
+    )
+
+Follow-up message:
+"Hey! How was dinner at *{restaurant}* last night? 🍽️"
+
+Buttons: ["⭐ Loved it!", "😐 It was okay", "👎 Not great"]
+
+On rating response:
+1. Save to ratings.json
+2. If "Loved it": save dish to user history via history.py
+   so it gets recommended less (avoid repetition)
+3. If "Not great": add restaurant to a soft blacklist
+   (avoid recommending again for 30 days)
+
+Append to ratings.json:
+{
+  "chat_id": 123456789,
+  "restaurant": "Malaka Spice",
+  "dish": "Dimsums",
+  "rating": "Loved it!",
+  "timestamp": "2025-04-02T20:00:00"
+}
+
+================================================================
+STEP 12 — ERROR HANDLING
+================================================================
+
+1. Google Places returns empty list:
+   "Hmm, nothing's open matching that right now 😕
+    Want to try a different vibe or budget?"
+   Show Q3 (mood) and Q5 (budget) buttons.
+
+2. Google Places API auth error (401/403):
+   Log to console: "Google Places auth error — check key"
+   User: "Something went wrong. Try again in a moment!"
+
+3. Claude API failure:
+   Retry once after 2 seconds.
+   If still failing: "I'm having a moment 😅 Try again shortly."
+
+4. Swiggy MCP cart addition fails:
+   Silently fall back to Swiggy deeplink. No error shown.
+
+5. User types free text during button-only questions:
+   "Just tap one of the options above 👆"
+   Do not change state.
+
+6. /cancel at any point:
+   Clean exit. "Come back when you're hungry 🍽️"
+
+7. Timeout (Places or Claude > 10 seconds):
+   "Taking longer than usual... 🕐 Almost there!"
+   Retry once. Then: "Having trouble right now. Try again?"
+
+================================================================
+STEP 13 — DEPLOYMENT (Railway)
+================================================================
+
+Procfile:
+    worker: python bot.py
+
+runtime.txt:
+    python-3.11.0
+
+Steps:
+1. git init && git add . (confirm .env is NOT staged)
+2. git commit -m "DinePick bot v1"
+3. Create private GitHub repo, push
+4. railway.app → New Project → Deploy from GitHub
+5. Variables tab → add all 3 keys:
+   TELEGRAM_BOT_TOKEN
+   GOOGLE_PLACES_API_KEY
+   ANTHROPIC_API_KEY
+6. Deploy. Bot runs 24/7 on Railway free tier.
+
+Long polling — no webhook or domain needed.
+
+================================================================
+BUILD ORDER — FOLLOW THIS EXACTLY
+================================================================
+
+[ ] 1.  Create .env, .env.example, .gitignore
+[ ] 2.  pip install -r requirements.txt
+[ ] 3.  config.py — run verification snippet, confirm all 3 keys
+[ ] 4.  history.py — implement get/save functions, test with
+        dummy user ID
+[ ] 5.  bot.py — /start only, test bot responds in Telegram
+[ ] 6.  handlers.py — full question flow with dummy output card
+        TEST: does bot ask all questions and show a fake card?
+[ ] 7.  places.py — implement and test standalone with a
+        hardcoded query: "italian restaurant pune"
+        TEST: does it return a restaurant list with reviews?
+[ ] 8.  recommender.py — implement both Claude calls and test
+        with dummy restaurant data
+        TEST: do both calls return correct format?
+[ ] 9.  Wire places.py + recommender.py into handlers.py
+        TEST: full end-to-end real flow — does it pick one?
+[ ] 10. Implement output card with all buttons and deeplinks
+[ ] 11. Implement re-roll mechanic (unlimited, with fresh
+        API call fallback when candidates exhausted)
+[ ] 12. Implement Swiggy MCP cart addition (delivery flow only)
+        with deeplink fallback
+[ ] 13. Implement follow-up nudge via JobQueue
+[ ] 14. Implement feedback → history saving (loved it / not great)
+[ ] 15. Add all error handling
+[ ] 16. Deploy to Railway
+[ ] 17. Test full flow on live bot
+
+================================================================
+NON-NEGOTIABLE CONSTRAINTS
+================================================================
+
+- NEVER show more than 1 restaurant in the output card
+- NEVER auto-checkout or book anything without user confirmation
+- NEVER do table booking — this is explicitly not a feature
+- Re-rolls are UNLIMITED — remove any counter-based limits
+- Dietary preference must be respected 100% of the time
+- Dish recommendations must avoid past_dishes from history
+- ALL questions use inline buttons except "Something else" craving
+- Bot must respond in under 10 seconds (use typing indicator)
+- Tone: warm, decisive, slightly playful — like a foodie friend
+- python-telegram-bot v20+ (async/await throughout)
+- NEVER hardcode API keys — always from .env via config.py
+- ALWAYS url-encode restaurant/dish names in deeplinks
+- NEVER commit .env to git
+
+================================================================
+FIRST MESSAGE TO PASTE INTO CLAUDE CODE
+================================================================
+
+"I'm building a Telegram bot called DinePick that solves
+restaurant and dish decision fatigue. It asks smart questions
+and picks ONE restaurant + recommends specific dishes based on
+mood, health, budget, past choices, and time of day.
+
+I have all 3 API keys in my .env file:
+TELEGRAM_BOT_TOKEN, GOOGLE_PLACES_API_KEY, ANTHROPIC_API_KEY.
+
+The full build spec is in CLAUDE_CODE_INSTRUCTIONS.txt.
+Please read it fully before writing any code.
+
+Then follow the build order exactly:
+1. Verify .env, .env.example, .gitignore exist
+2. Run the key verification snippet from Step 0
+3. Build each file in order, testing after each step
+4. Tell me when each step passes its test before moving on
+
+Do not skip steps. Do not combine steps. Build and test one
+at a time."
+
+================================================================
+END OF INSTRUCTIONS — v3
+================================================================
