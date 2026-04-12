@@ -5,3 +5,4 @@ __pycache__/
 user_history.json
 ratings.json
 .venv/
+client_secret*.json
